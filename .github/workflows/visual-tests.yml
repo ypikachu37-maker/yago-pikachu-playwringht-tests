@@ -2,34 +2,64 @@ name: Visual audit (read-only)
 
 on:
   workflow_dispatch:
-    inputs:
-      preview_url:
-        description: "URL exata do Vercel Preview (não usar produção)"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 jobs:
   visual-audit:
+    if: github.ref == 'refs/heads/security/oidc-preview-visual-audit'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PREVIEW_URL: https://site-ej01ej16k-yago-pikachu.vercel.app
+
     steps:
       - name: Checkout test repository
         uses: actions/checkout@v4
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
       - name: Install dependencies
         run: npm install
+
+      - name: Validate authorized Preview URL
+        run: |
+          node -e '
+          const u = new URL(process.env.PREVIEW_URL);
+          if (
+            u.origin !== "https://site-ej01ej16k-yago-pikachu.vercel.app" ||
+            u.pathname !== "/" ||
+            u.search ||
+            u.hash
+          ) {
+            throw new Error("URL não autorizada");
+          }
+          '
+
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
+
+      - name: Obtain temporary GitHub OIDC identity
+        id: vercel_oidc
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("https://github.com/ypikachu37-maker");
+            core.setSecret(token);
+            core.setOutput("token", token);
+
       - name: Run read-only visual audit
         run: npm run test:visual
         env:
-          PREVIEW_URL: ${{ inputs.preview_url }}
+          VERCEL_TRUSTED_OIDC_TOKEN: ${{ steps.vercel_oidc.outputs.token }}
+
       - name: Upload screenshots and report
         if: always()
         uses: actions/upload-artifact@v4
