@@ -1,0 +1,43 @@
+name: Visual audit (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_url:
+        description: "URL exata do Vercel Preview (não usar produção)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  visual-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout test repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm install
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run read-only visual audit
+        run: npm run test:visual
+        env:
+          PREVIEW_URL: ${{ inputs.preview_url }}
+      - name: Upload screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yago-barber-visual-audit
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: warn
+          retention-days: 14
