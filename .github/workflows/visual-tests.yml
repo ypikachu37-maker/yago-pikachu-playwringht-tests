@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   visual-audit:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/security/oidc-preview-visual-audit'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -51,7 +51,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const token = await core.getIDToken();
+            const token = await core.getIDToken("https://github.com/ypikachu37-maker");
             core.setSecret(token);
             core.setOutput("token", token);
 
