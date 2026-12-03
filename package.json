@@ -1,0 +1,7 @@
+{
+  "name": "yago-pikachu-barber-visual-audit",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "test:visual": "playwright test" },
+  "devDependencies": { "@playwright/test": "^1.58.0" }
+}
