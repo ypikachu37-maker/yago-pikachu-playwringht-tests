@@ -87,21 +87,9 @@ test(
       });
 
       const status = response?.status() ?? null;
-      expect(
-        status,
-        `A página ${route.path} deve responder com HTTP 2xx`
-      ).not.toBeNull();
-      expect(
-        status as number,
-        `Resposta HTTP inválida em ${route.path}`
-      ).toBeGreaterThanOrEqual(200);
-      expect(
-        status as number,
-        `Resposta HTTP inválida em ${route.path}`
-      ).toBeLessThan(300);
 
+      // Captura evidências mesmo quando a página responde com erro HTTP.
       await page.waitForTimeout(1000);
-
       await page.screenshot({
         path: testInfo.outputPath(`${route.name}.png`),
         fullPage: true
@@ -118,6 +106,19 @@ test(
         status,
         ...metrics
       }));
+
+      expect(
+        status,
+        `A página ${route.path} deve responder com HTTP 2xx`
+      ).not.toBeNull();
+      expect(
+        status as number,
+        `Resposta HTTP inválida em ${route.path}`
+      ).toBeGreaterThanOrEqual(200);
+      expect(
+        status as number,
+        `Resposta HTTP inválida em ${route.path}`
+      ).toBeLessThan(300);
 
       expect(
         metrics.documentWidth,
