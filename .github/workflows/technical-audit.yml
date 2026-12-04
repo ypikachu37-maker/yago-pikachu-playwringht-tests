@@ -1,0 +1,135 @@
+name: Technical Audit - Yago Pikachu Barber Patched
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yago-pikachu-patched-audit
+  cancel-in-progress: false
+
+env:
+  BASE_REPOSITORY: ypikachu37-maker/Yago-pikachu
+  BASE_SHA: d6df8b41e09dcb6d4b9f60e37f523a9b50f01904
+  BASE_TREE: 563c30ccb73ec3eae5cdd278dca022a7521ca6f1
+  EXPECTED_LOCK_SHA256: 44fa28a7b6e3ae3c145a0f4ff4e3789c2c1a0f74c4ee69211da8dfb50151747c
+  EXPECTED_PATCH_SHA256: f05d918628eeb45b4a7d02ffb476a272d8d337ca2973a7a1714e4798fe5ac905
+  SOURCE_DIR: ${{ runner.temp }}/yago-pikachu-source
+  LOG_DIR: ${{ runner.temp }}/yago-pikachu-audit-logs
+
+jobs:
+  audit:
+    name: Validate patched source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout auxiliary audit repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: audit-harness
+          persist-credentials: false
+      - name: Set up exact Node.js version
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+      - name: Prepare isolated source and apply patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          git init "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" remote add origin "https://github.com/${BASE_REPOSITORY}.git"
+          git -C "$SOURCE_DIR" fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
+          ACTUAL_SHA="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          ACTUAL_TREE="$(git -C "$SOURCE_DIR" rev-parse 'HEAD^{tree}')"
+          test "$ACTUAL_SHA" = "$BASE_SHA"
+          test "$ACTUAL_TREE" = "$BASE_TREE"
+          PATCH_FILE="$GITHUB_WORKSPACE/audit-harness/.github/patches/Yago-Pikachu-Barber-atualizacao.patch"
+          ACTUAL_PATCH_HASH="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+          test "$ACTUAL_PATCH_HASH" = "$EXPECTED_PATCH_SHA256"
+          LOCK_BEFORE="$(sha256sum "$SOURCE_DIR/package-lock.json" | awk '{print $1}')"
+          test "$LOCK_BEFORE" = "$EXPECTED_LOCK_SHA256"
+          git -C "$SOURCE_DIR" apply --check "$PATCH_FILE"
+          git -C "$SOURCE_DIR" apply "$PATCH_FILE"
+          cat > "$RUNNER_TEMP/expected-patched-paths.txt" <<'EOF'
+          src/app/admin/configuracoes/actions.ts
+          src/app/api/admin/users/route.ts
+          src/app/api/auth/bootstrap-owner/route.ts
+          src/app/auth/callback/route.ts
+          src/app/entrar/page.tsx
+          src/lib/auth/restore-profile-state.d.mts
+          src/lib/auth/restore-profile-state.mjs
+          src/lib/auth/safe-next.d.mts
+          src/lib/auth/safe-next.mjs
+          tests/restore-profile-state.test.mjs
+          tests/safe-next.test.mjs
+          EOF
+          git -C "$SOURCE_DIR" status --porcelain --untracked-files=all | cut -c4- | sort > "$RUNNER_TEMP/actual-patched-paths.txt"
+          sort "$RUNNER_TEMP/expected-patched-paths.txt" -o "$RUNNER_TEMP/expected-patched-paths.txt"
+          diff -u "$RUNNER_TEMP/expected-patched-paths.txt" "$RUNNER_TEMP/actual-patched-paths.txt"
+          grep -Fq 'role,is_active,deactivated_at' "$SOURCE_DIR/src/app/auth/callback/route.ts"
+          grep -Fq 'restoreProfileState' "$SOURCE_DIR/src/app/auth/callback/route.ts"
+          git -C "$SOURCE_DIR" diff --check
+          git -C "$SOURCE_DIR" diff --quiet -- package-lock.json
+          echo "Base commit: $ACTUAL_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Base tree: $ACTUAL_TREE" >> "$GITHUB_STEP_SUMMARY"
+          echo "Patch SHA-256: $ACTUAL_PATCH_HASH" >> "$GITHUB_STEP_SUMMARY"
+          echo "Patched paths: 11, exact match" >> "$GITHUB_STEP_SUMMARY"
+          echo "Lockfile unchanged: $LOCK_BEFORE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install and run technical validations
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$LOG_DIR"
+          cd "$SOURCE_DIR"
+          run_check() {
+            NAME="$1"
+            shift
+            "$@" > "$LOG_DIR/$NAME.log" 2>&1
+            RC=$?
+            echo "$RC" > "$LOG_DIR/$NAME.exit-code"
+            echo "$NAME=$RC" >> "$LOG_DIR/results.txt"
+          }
+          run_check npm-ci npm ci --no-audit --no-fund
+          CI_RC="$(cat "$LOG_DIR/npm-ci.exit-code")"
+          run_check npm-test npm test
+          if [ "$CI_RC" = "0" ]; then
+            run_check lint npm run lint
+            run_check typecheck ./node_modules/.bin/tsc --noEmit
+            run_check build npm run build
+          else
+            echo "SKIPPED" > "$LOG_DIR/lint.exit-code"
+            echo "SKIPPED" > "$LOG_DIR/typecheck.exit-code"
+            echo "SKIPPED" > "$LOG_DIR/build.exit-code"
+            echo "lint=SKIPPED" >> "$LOG_DIR/results.txt"
+            echo "typecheck=SKIPPED" >> "$LOG_DIR/results.txt"
+            echo "build=SKIPPED" >> "$LOG_DIR/results.txt"
+          fi
+          LOCK_AFTER="$(sha256sum package-lock.json | awk '{print $1}')"
+          echo "$LOCK_AFTER" > "$LOG_DIR/package-lock.sha256"
+          if [ "$LOCK_AFTER" != "$EXPECTED_LOCK_SHA256" ]; then
+            echo "lock-integrity=1" >> "$LOG_DIR/results.txt"
+          else
+            echo "lock-integrity=0" >> "$LOG_DIR/results.txt"
+          fi
+          {
+            echo "## Technical audit results"
+            echo
+            cat "$LOG_DIR/results.txt"
+            echo
+            echo "Lockfile SHA-256: $LOCK_AFTER"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if awk -F= '$2 != "0" { failed=1 } END { exit !failed }' "$LOG_DIR/results.txt"; then
+            exit 1
+          fi
+      - name: Upload audit logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yago-pikachu-patched-technical-audit
+          path: ${{ runner.temp }}/yago-pikachu-audit-logs/
+          if-no-files-found: warn
+          retention-days: 14

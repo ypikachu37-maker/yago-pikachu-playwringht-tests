@@ -1,0 +1,421 @@
+diff --git a/src/app/admin/configuracoes/actions.ts b/src/app/admin/configuracoes/actions.ts
+index a0c38087964dd9f279ea6ae79f6178fff0ab1d3e..622df44ae5963b0fee3c8a00209dfcb0e2c723b4 100644
+--- a/src/app/admin/configuracoes/actions.ts
++++ b/src/app/admin/configuracoes/actions.ts
+@@ -19,7 +19,7 @@ export async function createBarber(f:FormData){
+  const configuredSiteUrl=process.env.NEXT_PUBLIC_SITE_URL??"";
+  await createStaffInvitation({
+   admin:db,email,fullName:name,role:"barber",invitedBy:user.id,
+-  redirectTo:siteUrl(configuredSiteUrl)?siteUrl(configuredSiteUrl)+"/auth/callback?next=/admin":undefined,
++  redirectTo:siteUrl(configuredSiteUrl)?siteUrl(configuredSiteUrl)+"/auth/callback?next=/admin&invitation=1":undefined,
+  });
+  refresh();
+ }
+diff --git a/src/app/api/admin/users/route.ts b/src/app/api/admin/users/route.ts
+index e82b0c8533491c2d533d114c409793ac17abc6d0..5ea6e1391df1766d8fb02fe92747636e07be7586 100644
+--- a/src/app/api/admin/users/route.ts
++++ b/src/app/api/admin/users/route.ts
+@@ -64,7 +64,7 @@ export async function POST(request: NextRequest) {
+     const origin = new URL(request.url).origin;
+     await createStaffInvitation({
+       admin, email, fullName, role, invitedBy: user.id,
+-      redirectTo: origin + "/auth/callback?next=/admin",
++      redirectTo: origin + "/auth/callback?next=/admin&invitation=1",
+     });
+ 
+     return NextResponse.json({ ok: true, message: "Convite enviado. A conta será ativada após a confirmação pelo titular." }, { status: 202 });
+diff --git a/src/app/api/auth/bootstrap-owner/route.ts b/src/app/api/auth/bootstrap-owner/route.ts
+index 78b89076649fb8cfc9b47b5cf891da64ab6c773f..cfa0f4bd5803481bae876ac4e31f7df136cf5883 100644
+--- a/src/app/api/auth/bootstrap-owner/route.ts
++++ b/src/app/api/auth/bootstrap-owner/route.ts
+@@ -23,27 +23,44 @@ export async function POST(request: NextRequest) {
+       return NextResponse.json({ error: "A configuração do primeiro proprietário já foi concluída." }, { status: 409 });
+     }
+ 
+-    const { data: existing } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+-    if (existing.users.some((u) => u.email?.toLowerCase() === OWNER_EMAIL)) {
+-      return NextResponse.json({ error: "Já existe uma conta Auth para este e-mail. Use recuperação de acesso ou peça a um proprietário para reenviar o convite." }, { status: 409 });
++    const { data: existingInvitation, error: invitationLookupError } = await admin.from("user_invitations")
++      .select("id,expires_at,status")
++      .eq("email", OWNER_EMAIL).eq("status", "pending")
++      .gt("expires_at", new Date().toISOString()).maybeSingle();
++    if (invitationLookupError) throw invitationLookupError;
++    if (existingInvitation) {
++      return NextResponse.json({ error: "Já existe um convite válido para o primeiro proprietário. Não será criado outro convite nem outra conta." }, { status: 409 });
++    }
++
++    // Search all Auth pages; a first-page-only lookup could miss an existing
++    // identity once the project has more than 1,000 users.
++    const perPage = 1000;
++    for (let page = 1; ; page += 1) {
++      const { data: existing, error: usersError } = await admin.auth.admin.listUsers({ page, perPage });
++      if (usersError) throw usersError;
++      if (existing.users.some((u) => u.email?.toLowerCase() === OWNER_EMAIL)) {
++        return NextResponse.json({ error: "Já existe uma conta Auth para este e-mail. Use a recuperação de acesso; nenhuma conta ou convite novo foi criado." }, { status: 409 });
++      }
++      if (existing.users.length < perPage) break;
+     }
+ 
+     const origin = new URL(request.url).origin;
+     const { data, error } = await admin.auth.admin.inviteUserByEmail(OWNER_EMAIL, {
+-      redirectTo: origin + "/auth/callback?next=/admin",
++      redirectTo: origin + "/auth/callback?next=/admin&invitation=1",
+       data: { full_name: "Proprietário Yago Pikachu Barber" },
+     });
+     if (error) throw error;
+     if (!data.user) throw new Error("O provedor não retornou o usuário convidado.");
+     createdAuthUserId = data.user.id;
+ 
+-    const { error: profileError } = await admin.from("profiles").update({
++    const { data: profile, error: profileError } = await admin.from("profiles").update({
+       full_name: "Proprietário Yago Pikachu Barber",
+       role: "owner",
+       is_active: false,
+       deactivated_at: null,
+-    }).eq("id", data.user.id);
++    }).eq("id", data.user.id).select("id").maybeSingle();
+     if (profileError) throw profileError;
++    if (!profile) throw new Error("O perfil de autenticação não foi criado; o convite será compensado.");
+ 
+     const { error: invitationError } = await admin.from("user_invitations").insert({
+       email: OWNER_EMAIL,
+diff --git a/src/app/auth/callback/route.ts b/src/app/auth/callback/route.ts
+index 3a15fe993a1e78dd4d8410c6e8e9d5e1bcaf5398..c050c06c126dab66e27de6f9acd5ded970257916 100644
+--- a/src/app/auth/callback/route.ts
++++ b/src/app/auth/callback/route.ts
+@@ -3,13 +3,11 @@ import { EmailOtpType } from "@supabase/supabase-js";
+ import { createClient } from "@/lib/supabase/server";
+ import { createAdminClient } from "@/lib/supabase/admin";
+ import { isInvitationEligible } from "@/lib/auth/invitation-eligibility.mjs";
++import { safeNextPath } from "@/lib/auth/safe-next.mjs";
++import { restoreProfileState } from "@/lib/auth/restore-profile-state.mjs";
+ 
+ const FIRST_OWNER_EMAIL = "ravelray432@gmail.com";
+ 
+-function safeNextPath(value: string | null) {
+-  if (!value || !value.startsWith("/") || value.startsWith("//") || value.includes("\\\\")) return "/";
+-  return value;
+-}
+ 
+ export async function GET(request: NextRequest) {
+   const { searchParams, origin } = new URL(request.url);
+@@ -17,6 +15,7 @@ export async function GET(request: NextRequest) {
+   const tokenHash = searchParams.get("token_hash");
+   const otpType = searchParams.get("type");
+   const next = safeNextPath(searchParams.get("next"));
++  const invitationCallback = searchParams.get("invitation") === "1";
+   const supabase = await createClient();
+ 
+   let verified = false;
+@@ -26,19 +25,46 @@ export async function GET(request: NextRequest) {
+   } else if (tokenHash && otpType) {
+     const { error } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type: otpType as EmailOtpType });
+     verified = !error;
++  } else {
++    // Email OTP may already have established the browser session. In that
++    // case, continue through this callback so invitation activation is not
++    // skipped by a client-side redirect straight to the destination.
++    const { data: { user }, error } = await supabase.auth.getUser();
++    verified = Boolean(user && !error);
+   }
+ 
+   if (!verified) return NextResponse.redirect(new URL("/entrar?erro=verificacao_email", origin));
+ 
+-  const { data: { user } } = await supabase.auth.getUser();
+-  if (!user?.email) return NextResponse.redirect(new URL(next, origin));
++  const { data: { user }, error: userError } = await supabase.auth.getUser();
++  if (userError || !user?.email) return NextResponse.redirect(new URL("/entrar?erro=verificacao_email", origin));
+ 
+-  // Password recovery uses the verified recovery session and does not need the
+-  // privileged invitation-management client or service-role key.
++  // Recovery only establishes a recovery session; it must not enter the
++  // invitation-acceptance path.
+   if (next === "/redefinir-senha") {
+     return NextResponse.redirect(new URL("/redefinir-senha", origin));
+   }
+ 
++  // Ordinary active customers and staff do not need the service-role key.
++  // Only inactive profiles can be pending invitations and require privileged
++  // verification/acceptance below.
++  const { data: ownProfile, error: profileLookupError } = await supabase
++    .from("profiles")
++    .select("is_active")
++    .eq("id", user.id)
++    .maybeSingle();
++  if (!profileLookupError && ownProfile?.is_active && !invitationCallback) {
++    return NextResponse.redirect(new URL(next, origin));
++  }
++
++  if (profileLookupError) {
++    await supabase.auth.signOut();
++    return NextResponse.redirect(new URL("/entrar?erro=perfil_indisponivel", origin));
++  }
++  if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
++    await supabase.auth.signOut();
++    return NextResponse.redirect(new URL("/entrar?erro=ativacao_pendente", origin));
++  }
++
+   try {
+     const admin = createAdminClient();
+     const { data: invitation, error: invitationError } = await admin.from("user_invitations")
+@@ -47,7 +73,12 @@ export async function GET(request: NextRequest) {
+       .gt("expires_at", new Date().toISOString()).maybeSingle();
+     if (invitationError) throw invitationError;
+ 
+-    if (invitation && isInvitationEligible({ invitation, user })) {
++    if (!invitation || !isInvitationEligible({ invitation, user })) {
++      await supabase.auth.signOut();
++      return NextResponse.redirect(new URL("/entrar?erro=convite_invalido_ou_expirado", origin));
++    }
++
++    {
+       let mayActivate = invitation.intended_role !== "administrator" && invitation.intended_role !== "owner";
+ 
+       // The allowlisted first owner is the sole exception to owner-controlled
+@@ -66,19 +97,59 @@ export async function GET(request: NextRequest) {
+         is_active: mayActivate,
+         deactivated_at: mayActivate ? null : new Date().toISOString(),
+       };
+-      const { error: profileError } = await admin.from("profiles").update(profileChanges).eq("id", user.id);
+-      if (profileError) throw profileError;
+-
+-      const { error: acceptedError } = await admin.from("user_invitations")
+-        .update({ status: "accepted", accepted_at: new Date().toISOString() }).eq("id", invitation.id);
+-      if (acceptedError) throw acceptedError;
+-
+-      const { error: auditError } = await admin.from("access_audit_logs").insert({
+-        target_user_id: user.id,
+-        action: mayActivate ? "user.invitation_accepted" : "user.invitation_accepted_pending_owner_activation",
+-        details: { role: invitation.intended_role },
+-      });
+-      if (auditError) throw auditError;
++      let profileChanged = false;
++      let invitationAccepted = false;
++      let previousProfile: { role: string; is_active: boolean; deactivated_at: string | null } | null = null;
++      try {
++        // Capture every field changed by invitation acceptance so compensation
++        // restores the exact prior authorization state if a later step fails.
++        const { data: profileBeforeUpdate, error: snapshotError } = await admin.from("profiles")
++          .select("role,is_active,deactivated_at")
++          .eq("id", user.id)
++          .maybeSingle();
++        if (snapshotError) throw snapshotError;
++        if (!profileBeforeUpdate) throw new Error("O perfil anterior não foi encontrado para compensação segura.");
++        previousProfile = {
++          role: profileBeforeUpdate.role,
++          is_active: profileBeforeUpdate.is_active,
++          deactivated_at: profileBeforeUpdate.deactivated_at,
++        };
++
++        // Claim the pending invitation first. The conditional update makes
++        // simultaneous callback requests single-winner before either can
++        // change the profile's role or active state.
++        const { data: acceptedInvitation, error: acceptedError } = await admin.from("user_invitations")
++          .update({ status: "accepted", accepted_at: new Date().toISOString() })
++          .eq("id", invitation.id).eq("status", "pending").select("id").maybeSingle();
++        if (acceptedError) throw acceptedError;
++        if (!acceptedInvitation) throw new Error("O convite deixou de estar pendente antes da aceitação.");
++        invitationAccepted = true;
++
++        const { data: changedProfile, error: profileError } = await admin.from("profiles").update(profileChanges)
++          .eq("id", user.id).select("id").maybeSingle();
++        if (profileError) throw profileError;
++        if (!changedProfile) throw new Error("O perfil não pôde ser atualizado.");
++        profileChanged = true;
++
++        const { error: auditError } = await admin.from("access_audit_logs").insert({
++          target_user_id: user.id,
++          action: mayActivate ? "user.invitation_accepted" : "user.invitation_accepted_pending_owner_activation",
++          details: { role: invitation.intended_role },
++        });
++        if (auditError) throw auditError;
++      } catch (cause) {
++        const rollbackErrors: string[] = [];
++        if (profileChanged && previousProfile) {
++          const restoreError = await restoreProfileState(admin, user.id, previousProfile);
++          if (restoreError) rollbackErrors.push("profile");
++        }
++        if (invitationAccepted) {
++          const { error } = await admin.from("user_invitations").update({ status: "pending", accepted_at: null }).eq("id", invitation.id);
++          if (error) rollbackErrors.push("invitation");
++        }
++        if (rollbackErrors.length) console.error("CRITICAL: invitation callback compensation incomplete", { userId: user.id, steps: rollbackErrors });
++        throw cause;
++      }
+ 
+       if (!mayActivate) {
+         await supabase.auth.signOut();
+diff --git a/src/app/entrar/page.tsx b/src/app/entrar/page.tsx
+index 160b680506b7061ceb55cc937e158155f3322abf..e05e8865b30eabc902f25f878a5bdb77b45f8b2c 100644
+--- a/src/app/entrar/page.tsx
++++ b/src/app/entrar/page.tsx
+@@ -2,12 +2,13 @@
+ import Link from "next/link";
+ import { FormEvent, useState } from "react";
+ import { createClient } from "@/lib/supabase/client";
+-function safeNext(){const raw=new URLSearchParams(window.location.search).get("next")||"/";return raw.startsWith("/")&&!raw.startsWith("//")?raw:"/";}
++import { safeNextPath } from "@/lib/auth/safe-next.mjs";
++function safeNext(){return safeNextPath(new URLSearchParams(window.location.search).get("next"));}
+ export default function EntrarPage() {
+  const [email,setEmail]=useState(""),[token,setToken]=useState(""),[sent,setSent]=useState(false),[resetMode,setResetMode]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState("");
+  async function continueWithGoogle(){setBusy(true);setMessage("");try{const supabase=createClient();const redirectTo=new URL("/auth/callback?next="+encodeURIComponent(safeNext()),window.location.origin).toString();const {error}=await supabase.auth.signInWithOAuth({provider:"google",options:{redirectTo,queryParams:{access_type:"offline",prompt:"select_account"}}});if(error)throw error;}catch(error){setMessage(error instanceof Error?error.message:"Não foi possível iniciar o login com Google.");setBusy(false);}}
+  async function requestCode(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);setMessage("");try{const supabase=createClient();const {error}=await supabase.auth.signInWithOtp({email:email.trim(),options:{shouldCreateUser:true}});if(error)throw error;setSent(true);setMessage("Enviamos um código para seu e-mail. Confira também a caixa de spam.");}catch(error){setMessage(error instanceof Error?error.message:"Não foi possível enviar o código.");}finally{setBusy(false);}}
+- async function verifyCode(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);setMessage("");try{const supabase=createClient();const {error}=await supabase.auth.verifyOtp({email:email.trim(),token:token.trim(),type:"email"});if(error)throw error;window.location.assign(safeNext());}catch(error){setMessage(error instanceof Error?error.message:"Código inválido ou expirado.");setBusy(false);}}
++ async function verifyCode(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);setMessage("");try{const supabase=createClient();const {error}=await supabase.auth.verifyOtp({email:email.trim(),token:token.trim(),type:"email"});if(error)throw error;window.location.assign("/auth/callback?next="+encodeURIComponent(safeNext()));}catch(error){setMessage(error instanceof Error?error.message:"Código inválido ou expirado.");setBusy(false);}}
+  async function requestPasswordReset(){if(!email.trim()){setMessage("Informe seu e-mail para receber o link de recuperação.");return;}setBusy(true);setMessage("");try{const supabase=createClient();const redirectTo=new URL("/auth/callback?next=/redefinir-senha",window.location.origin).toString();const {error}=await supabase.auth.resetPasswordForEmail(email.trim(),{redirectTo});if(error)throw error;setMessage("Se existir uma conta com esse e-mail, enviaremos um link de recuperação. Confira também o spam.");}catch(error){setMessage(error instanceof Error?error.message:"Não foi possível solicitar a recuperação.");}finally{setBusy(false);}}
+  return <main className="shell"><header className="nav"><Link className="brand" href="/">YP <small>BARBER</small></Link><Link className="navlinks" href="/">Voltar</Link></header><section className="page"><div className="eyebrow">Acesso seguro do cliente</div><h1>{resetMode?"Recuperar sua ":"Entre na sua "}<span className="gold">{resetMode?"senha.":"conta."}</span></h1><div className="panel login-panel">{!resetMode&&<><button className="btn secondary login-google" type="button" onClick={continueWithGoogle} disabled={busy}>{busy?"AGUARDE…":"CONTINUAR COM GOOGLE"}</button><div className="login-divider">ou entre com seu e-mail</div></>}<form onSubmit={sent?verifyCode:requestCode}><label className="field"><span>Seu e-mail</span><input type="email" autoComplete="email" required value={email} onChange={e=>setEmail(e.target.value)} disabled={sent}/></label>{sent&&<label className="field"><span>Código de 6 dígitos</span><input inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required value={token} onChange={e=>setToken(e.target.value)}/></label>}{!resetMode&&<button className="btn primary full-width" type="submit" disabled={busy}>{busy?"AGUARDE…":sent?"CONFIRMAR CÓDIGO":"ENVIAR CÓDIGO"}</button>}</form>{resetMode&&<button className="btn primary full-width" type="button" disabled={busy} onClick={requestPasswordReset}>{busy?"AGUARDE…":"ENVIAR LINK DE RECUPERAÇÃO"}</button>}{message&&<p className="notice" role="status">{message}</p>}{!resetMode&&!sent&&<button className="btn secondary full-width" type="button" disabled={busy} onClick={()=>{setResetMode(true);setMessage("");}}>ESQUECI MINHA SENHA</button>}{sent&&<button className="btn secondary full-width" type="button" onClick={()=>{setSent(false);setToken("");setMessage("");}}>ALTERAR E-MAIL</button>}{resetMode&&<button className="btn secondary full-width" type="button" onClick={()=>{setResetMode(false);setMessage("");}}>VOLTAR AO LOGIN</button>}<p className="notice">Nunca compartilhe seu código de acesso. O login Google depende da ativação do provedor.</p><p className="notice">Se você iniciou um agendamento, suas escolhas serão recuperadas depois que entrar na conta.</p></div></section></main>;
+ }
+diff --git a/src/lib/auth/restore-profile-state.d.mts b/src/lib/auth/restore-profile-state.d.mts
+new file mode 100644
+index 0000000000000000000000000000000000000000..edcb1ce6a6d72598ef722559db346de23d54df97
+--- /dev/null
++++ b/src/lib/auth/restore-profile-state.d.mts
+@@ -0,0 +1,11 @@
++export type PreviousProfileState = {
++  role: string;
++  is_active: boolean;
++  deactivated_at: string | null;
++};
++
++export function restoreProfileState(
++  admin: any,
++  userId: string,
++  previousProfile: PreviousProfileState,
++): Promise<Error | null>;
+diff --git a/src/lib/auth/restore-profile-state.mjs b/src/lib/auth/restore-profile-state.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee752bd58561888c72c49a723b030fbbe46a9e83
+--- /dev/null
++++ b/src/lib/auth/restore-profile-state.mjs
+@@ -0,0 +1,20 @@
++/**
++ * Restore the authorization fields changed while accepting an invitation.
++ * Returns an error when the database update fails or no profile was restored.
++ */
++export async function restoreProfileState(admin, userId, previousProfile) {
++  const { data, error } = await admin
++    .from("profiles")
++    .update({
++      role: previousProfile.role,
++      is_active: previousProfile.is_active,
++      deactivated_at: previousProfile.deactivated_at,
++    })
++    .eq("id", userId)
++    .select("id")
++    .maybeSingle();
++
++  if (error) return error;
++  if (!data) return new Error("Profile compensation did not restore a row.");
++  return null;
++}
+diff --git a/src/lib/auth/safe-next.d.mts b/src/lib/auth/safe-next.d.mts
+new file mode 100644
+index 0000000000000000000000000000000000000000..80cafc1c4ca3b635bfa825c5e450fc2077dc7e77
+--- /dev/null
++++ b/src/lib/auth/safe-next.d.mts
+@@ -0,0 +1 @@
++export function safeNextPath(value: string | null): string;
+diff --git a/src/lib/auth/safe-next.mjs b/src/lib/auth/safe-next.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3f2200d2ac95061c974cafd89396eb4216986cd
+--- /dev/null
++++ b/src/lib/auth/safe-next.mjs
+@@ -0,0 +1,7 @@
++/** Return a same-origin absolute path or the application root. */
++export function safeNextPath(value) {
++  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.includes("\\") || /[\u0000-\u001f\u007f]/.test(value)) {
++    return "/";
++  }
++  return value;
++}
+diff --git a/tests/restore-profile-state.test.mjs b/tests/restore-profile-state.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..97abdac07c2d48e20b1fd0652c06d85b8ffda459
+--- /dev/null
++++ b/tests/restore-profile-state.test.mjs
+@@ -0,0 +1,60 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { restoreProfileState } from "../src/lib/auth/restore-profile-state.mjs";
++
++function mockAdmin({ error = null, data = { id: "user-1" } } = {}) {
++  const calls = [];
++  const admin = {
++    from(table) {
++      return {
++        update(values) {
++          calls.push({ table, values });
++          return {
++            eq(column, value) {
++              calls.push({ column, value });
++              return {
++                select(columns) {
++                  calls.push({ columns });
++                  return { async maybeSingle() { return { data, error }; } };
++                },
++              };
++            },
++          };
++        },
++      };
++    },
++  };
++  return { admin, calls };
++}
++
++test("restores role, is_active, and deactivated_at exactly", async () => {
++  const previous = {
++    role: "customer",
++    is_active: false,
++    deactivated_at: "2026-10-12T09:30:00.000Z",
++  };
++  const { admin, calls } = mockAdmin();
++
++  const error = await restoreProfileState(admin, "user-1", previous);
++
++  assert.equal(error, null);
++  assert.deepEqual(calls[0], { table: "profiles", values: previous });
++  assert.deepEqual(calls[1], { column: "id", value: "user-1" });
++});
++
++test("reports a failed profile restoration", async () => {
++  const failure = new Error("database unavailable");
++  const { admin } = mockAdmin({ error: failure });
++  const error = await restoreProfileState(admin, "user-1", {
++    role: "owner", is_active: true, deactivated_at: null,
++  });
++  assert.equal(error, failure);
++});
++
++test("reports when no profile row was restored", async () => {
++  const { admin } = mockAdmin({ data: null });
++  const error = await restoreProfileState(admin, "user-1", {
++    role: "barber", is_active: false, deactivated_at: null,
++  });
++  assert.match(error.message, /did not restore a row/);
++});
+diff --git a/tests/safe-next.test.mjs b/tests/safe-next.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c37db43266cfd42ab438eaf35380cbe1cbacea9a
+--- /dev/null
++++ b/tests/safe-next.test.mjs
+@@ -0,0 +1,19 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { safeNextPath } from "../src/lib/auth/safe-next.mjs";
++
++test("allows a local absolute path and its query string", () => {
++  assert.equal(safeNextPath("/agendamentos?filtro=proximos"), "/agendamentos?filtro=proximos");
++});
++
++test("defaults empty and non-local destinations to the application root", () => {
++  for (const value of [null, "", "https://evil.example", "//evil.example", "agendamentos"]) {
++    assert.equal(safeNextPath(value), "/");
++  }
++});
++
++test("rejects backslashes and control characters", () => {
++  for (const value of ["/\\evil.example", "/foo\\bar", "/foo\nbar", "/foo\u007fbar"]) {
++    assert.equal(safeNextPath(value), "/");
++  }
++});
